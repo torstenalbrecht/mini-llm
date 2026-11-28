@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mini·llm – Chat</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<main>
+  <div class="chat-layout">
+    <section class="panel chat-main">
+      <div class="chat-log" id="log">
+        <div class="empty" id="empty">
+          <h1>Was soll das Modell fortsetzen?</h1>
+          <p>Das Modell liest deinen Text Byte für Byte und schreibt ihn weiter. Öffne den
+            <a href="/inspector" target="inspector">Inspector</a> in einem zweiten Fenster, um live zuzusehen.</p>
+          <div class="chips" id="chips">
+            <button>ROMEO:</button>
+            <button>To be, or not to be</button>
+            <button>KING HENRY:
+My lords, </button>
+            <button>Es war einmal</button>
+          </div>
+        </div>
+      </div>
+      <form class="composer" id="form">
+        <textarea id="prompt" placeholder="Text eingeben … (Enter = senden, Shift+Enter = neue Zeile)"></textarea>
+        <div class="grid" style="align-content:start">
+          <button class="btn primary" id="send" type="submit">Senden</button>
+          <button class="btn" id="stop" type="button" disabled>Stopp</button>
+        </div>
+      </form>
+    </section>
+
+    <aside class="panel grid" style="align-content:start">
+      <h2>Einstellungen</h2>
+      <label class="f">Temperatur <output id="o-temp">0.8</output>
+        <input type="range" id="temp" min="0" max="2" step="0.05" value="0.8"></label>
+      <label class="f">Top-k <output id="o-topk">40</output>
+        <input type="range" id="topk" min="0" max="256" step="1" value="40"></label>
+      <label class="f">Top-p <output id="o-topp">0.95</output>
+        <input type="range" id="topp" min="0.05" max="1" step="0.01" value="0.95"></label>
+      <label class="f">Max. Länge (Bytes) <output id="o-len">300</output>
+        <input type="range" id="len" min="10" max="1000" step="10" value="300"></label>
+      <label class="row small"><input type="checkbox" id="history"> Bisherigen Verlauf als Kontext mitgeben</label>
+      <label class="row small"><input type="checkbox" id="stopnl"> Bei Leerzeile anhalten</label>
+      <hr style="border:none;border-top:1px solid var(--line);width:100%">
+      <p class="hint">Temperatur 0 = immer das wahrscheinlichste Byte. Höher = kreativer, aber wirrer.
+        Top-k/Top-p schneiden unwahrscheinliche Bytes ab.</p>
+      <button class="btn" id="clear" type="button">Verlauf leeren</button>
+      <a class="btn" href="/inspector" target="inspector" style="text-align:center;text-decoration:none">Inspector öffnen ↗</a>
+    </aside>
+  </div>
+</main>
+
+<script src="/static/common.js"></script>
+<script>
+header("chat");
+const log = $("#log"), prompt = $("#prompt");
+let history = "", current = null, busy = false;
+
+for (const [id, out] of [["temp","o-temp"],["topk","o-topk"],["topp","o-topp"],["len","o-len"]]) {
+  $("#" + id).addEventListener("input", (e) => ($("#" + out).textContent = e.target.value));
+}
+
+const sock = liveSocket("/ws/chat", (m) => {
+  if (m.type === "token") {
+    current.textContent += m.text;
+    current.__text += m.text;
+    log.scrollTop = log.scrollHeight;
+  } else if (m.type === "done") {
+    current.classList.remove("streaming");
+    history += current.__text;
+    busy = false; $("#send").disabled = false; $("#stop").disabled = true;
+    prompt.focus();
+  }
+});
+
+function add(cls, text) {
+  $("#empty")?.remove();
+  const d = document.createElement("div");
+  d.className = "msg " + cls;
+  d.textContent = text;
+  log.appendChild(d);
+  log.scrollTop = log.scrollHeight;
+  return d;
+}
+
+function send(text) {
+  if (busy || !text) return;
+  busy = true; $("#send").disabled = true; $("#stop").disabled = false;
+  add("user", text);
+  const full = $("#history").checked ? history + text : text;
+  history = full;
+  current = add("bot streaming", "");
+  current.__text = "";
+  sock.send({
+    prompt: full,
+    temperature: +$("#temp").value, top_k: +$("#topk").value, top_p: +$("#topp").value,
+    max_new: +$("#len").value,
+    stop: $("#stopnl").checked ? "\n\n" : null,
+  });
+  prompt.value = "";
+}
+
+$("#form").addEventListener("submit", (e) => { e.preventDefault(); send(prompt.value); });
+prompt.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(prompt.value); }
+});
+$$("#chips button").forEach((b) => b.addEventListener("click", () => send(b.textContent)));
+$("#clear").addEventListener("click", () => { history = ""; log.innerHTML = ""; });
+$("#stop").addEventListener("click", () => api("/api/generate/stop", { method: "POST" }));
+</script>
+</body>
+</html>

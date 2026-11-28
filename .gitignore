@@ -1,0 +1,51 @@
+# ---------------------------------------------------------------
+# mini·llm
+# ---------------------------------------------------------------
+
+# Eigene Modelle nicht versionieren – nur das Grundmodell
+models/*.pt
+!models/base.pt
+
+# Hochgeladene / heruntergeladene Trainingstexte – nur das Beispielkorpus
+data/*
+!data/shakespeare.txt
+
+# Docker-Volumes aus compose.yaml
+volumes/
+
+# Logs, temporäre Checkpoints
+*.log
+*.tmp
+*.pt.tmp
+
+# ---------------------------------------------------------------
+# Python
+# ---------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.python-version
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# ---------------------------------------------------------------
+# Umgebung & Geheimnisse
+# ---------------------------------------------------------------
+.env
+.env.*
+!.env.example
+
+# ---------------------------------------------------------------
+# Editor & Betriebssystem
+# ---------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db

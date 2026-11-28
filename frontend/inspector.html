@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mini·llm – Inspector</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<main class="grid">
+  <section class="panel">
+    <div class="row" style="justify-content:space-between">
+      <div>
+        <h2><span class="dot" id="live"></span>Live-Generierung</h2>
+        <p class="hint" style="margin:0">Folgt automatisch jeder Anfrage aus dem Chat. Klick auf ein Zeichen zeigt den Zustand des Modells in diesem Moment.</p>
+      </div>
+      <form class="row" id="own" style="flex:1;max-width:560px">
+        <input type="text" id="own-prompt" placeholder="Oder hier direkt einen Prompt testen …" style="flex:1">
+        <button class="btn primary">Start</button>
+      </form>
+    </div>
+    <div class="stream panel" id="stream" style="margin-top:12px;background:var(--bg)"><span class="muted">Warte auf eine Generierung …</span></div>
+    <div class="stats" style="margin-top:12px">
+      <div class="stat"><div class="k">Schritt</div><div class="v" id="s-step">–</div></div>
+      <div class="stat"><div class="k">Gewählt</div><div class="v" id="s-tok">–</div></div>
+      <div class="stat"><div class="k">Wahrscheinlichkeit</div><div class="v" id="s-p">–</div></div>
+      <div class="stat"><div class="k">Unsicherheit (Entropie)</div><div class="v" id="s-ent">–</div></div>
+    </div>
+  </section>
+
+  <div class="insp">
+    <section class="panel">
+      <h2>Aufmerksamkeit</h2>
+      <p class="hint">Worauf „schaut“ das Modell, bevor es das nächste Zeichen wählt? Je heller, desto stärker.
+        Jeder Layer hat mehrere Heads, die unterschiedliche Muster lernen.</p>
+      <div class="row" style="margin-bottom:10px">
+        <div class="tabs-mini" id="layer-tabs"></div>
+        <div class="tabs-mini" id="head-tabs"></div>
+      </div>
+      <div class="attn-ctx" id="attn-ctx"></div>
+      <h2 style="margin-top:18px">Alle Heads auf einen Blick</h2>
+      <p class="hint">Jede Zeile ist ein Head, jede Spalte eine Position im Kontext (rechts = neuestes Zeichen).</p>
+      <div class="heads" id="heads"></div>
+    </section>
+
+    <div class="grid" style="align-content:start">
+      <section class="panel">
+        <h2>Nächstes Zeichen – Wahrscheinlichkeiten</h2>
+        <p class="hint">Die 12 Kandidaten mit der höchsten Wahrscheinlichkeit. Bernstein = tatsächlich gezogen.</p>
+        <div class="bars" id="bars"></div>
+      </section>
+      <section class="panel">
+        <h2>Schicht für Schicht (Logit-Lens)</h2>
+        <p class="hint">Was würde das Modell vorhersagen, wenn man nach dieser Schicht aufhören würde?
+          So sieht man, wie die Entscheidung durch die Schichten reift. ‖x‖ = Stärke des Signals.</p>
+        <div class="layers" id="layers"></div>
+      </section>
+    </div>
+  </div>
+
+  <section class="panel">
+    <h2>Analyse eines festen Textes</h2>
+    <p class="hint">Komplette Attention-Matrix (Zeile = lesendes Zeichen, Spalte = gelesenes Zeichen) und wie gut das Modell jedes Zeichen vorhergesehen hätte
+      (<span style="background:rgba(90,209,154,.35)">erwartet</span> … <span style="background:rgba(255,107,107,.35)">überraschend</span>).</p>
+    <form class="row" id="an-form">
+      <input type="text" id="an-text" value="ROMEO: But soft, what light through yonder window breaks?" style="flex:1">
+      <button class="btn primary">Analysieren</button>
+    </form>
+    <div class="surprise mono" id="surprise" style="margin:14px 0;line-height:1.9"></div>
+    <div class="row" style="margin-bottom:10px">
+      <div class="tabs-mini" id="an-layer"></div><div class="tabs-mini" id="an-head"></div>
+      <span class="small muted" id="an-hover"></span>
+    </div>
+    <div class="matrix-wrap"><canvas class="matrix" id="matrix"></canvas></div>
+  </section>
+</main>
+
+<script src="/static/common.js"></script>
+<script>
+header("inspector");
+let cfg = { n_layer: 4, n_head: 4 };
+let selLayer = 0, selHead = -1; // -1 = Mittelwert aller Heads
+let traces = [], viewIdx = -1, follow = true, promptLen = 0;
+
+// ---------- Tabs ----------
+function tabs(el, items, get, set) {
+  el.innerHTML = "";
+  items.forEach(([v, label]) => {
+    const b = document.createElement("button");
+    b.textContent = label; b.type = "button";
+    b.className = get() === v ? "on" : "";
+    b.onclick = () => { set(v); [...el.children].forEach((c) => c.classList.remove("on")); b.classList.add("on"); };
+    el.appendChild(b);
+  });
+}
+function buildTabs() {
+  tabs($("#layer-tabs"), [...Array(cfg.n_layer).keys()].map((i) => [i, "L" + (i + 1)]), () => selLayer, (v) => { selLayer = v; redraw(); });
+  tabs($("#head-tabs"), [[-1, "Ø"], ...[...Array(cfg.n_head).keys()].map((i) => [i, "H" + (i + 1)])], () => selHead, (v) => { selHead = v; redraw(); });
+  tabs($("#an-layer"), [...Array(cfg.n_layer).keys()].map((i) => [i, "L" + (i + 1)]), () => anLayer, (v) => { anLayer = v; if (an) runAnalyze(); });
+  tabs($("#an-head"), [[-1, "Ø"], ...[...Array(cfg.n_head).keys()].map((i) => [i, "H" + (i + 1)])], () => anHead, (v) => { anHead = v; drawMatrix(); });
+}
+
+// ---------- Live-Socket ----------
+liveSocket("/ws/trace", onTrace, (ok) => $("#live").classList.toggle("live", ok));
+const chat = liveSocket("/ws/chat", () => {});
+
+function onTrace(m) {
+  if (m.type === "model") {
+    if (m.config) { cfg = m.config; buildTabs(); }
+    renderModelBadge();
+  } else if (m.type === "gen_start") {
+    traces = []; viewIdx = -1; follow = true;
+    const s = $("#stream"); s.innerHTML = "";
+    const p = document.createElement("span");
+    p.className = "tok prompt"; p.textContent = m.prompt.slice(-400);
+    s.appendChild(p);
+  } else if (m.type === "token") {
+    traces.push(m);
+    const t = document.createElement("span");
+    t.className = "tok"; t.textContent = m.text;
+    t.style.background = confColor(m.trace.chosen_p);
+    t.title = `${m.label}  p=${(m.trace.chosen_p * 100).toFixed(1)}%`;
+    const idx = traces.length - 1;
+    t.onclick = () => { follow = false; show(idx); };
+    $("#stream").appendChild(t);
+    $("#stream").scrollTop = 1e9;
+    if (follow) show(idx);
+  }
+}
+
+function show(i) {
+  viewIdx = i;
+  $$("#stream .tok.sel").forEach((e) => e.classList.remove("sel"));
+  const el = $("#stream").children[i + 1]; if (el) el.classList.add("sel");
+  redraw();
+}
+
+function redraw() {
+  const m = traces[viewIdx]; if (!m) return;
+  const tr = m.trace;
+  $("#s-step").textContent = m.step + 1;
+  $("#s-tok").textContent = m.label;
+  $("#s-p").textContent = (tr.chosen_p * 100).toFixed(1) + " %";
+  $("#s-ent").textContent = tr.entropy.toFixed(2) + " nat";
+
+  // Wahrscheinlichkeiten
+  const max = tr.top[0].p;
+  $("#bars").innerHTML = tr.top.map((t) => `
+    <div class="bar ${t.chosen ? "chosen" : ""}">
+      <span class="lbl">${esc(t.label)}</span>
+      <span class="track"><span class="fill" style="display:block;width:${(t.p / max) * 100}%"></span></span>
+      <span class="val">${(t.p * 100).toFixed(1)}%</span>
+    </div>`).join("");
+
+  // Attention über Kontext
+  const layer = tr.attn[selLayer];
+  const w = selHead < 0 ? layer[0].map((_, j) => layer.reduce((s, h) => s + h[j], 0) / layer.length) : layer[selHead];
+  const mx = Math.max(...w);
+  $("#attn-ctx").innerHTML = tr.context.map((c, j) =>
+    `<span style="background:${attnColor(w[j] / mx)}" title="${(w[j] * 100).toFixed(1)}%">${esc(c)}</span>`).join("")
+    + `<span style="outline:1px solid var(--accent);color:var(--accent)">→${esc(m.label)}</span>`;
+
+  // Alle Heads als Streifen
+  const heads = $("#heads"); heads.innerHTML = "";
+  tr.attn.forEach((layer, li) => layer.forEach((h, hi) => {
+    const row = document.createElement("div"); row.className = "head-row";
+    row.innerHTML = `<span class="small mono ${li === selLayer && (selHead === hi || selHead < 0) ? "" : "muted"}">L${li + 1} H${hi + 1}</span>`;
+    const c = document.createElement("canvas"); c.width = h.length; c.height = 1;
+    const ctx = c.getContext("2d"); const hm = Math.max(...h);
+    h.forEach((v, j) => { ctx.fillStyle = attnColor(v / hm); ctx.fillRect(j, 0, 1, 1); });
+    row.appendChild(c); heads.appendChild(row);
+  }));
+
+  // Logit-Lens
+  const names = ["Embedding", ...tr.attn.map((_, i) => "Layer " + (i + 1))];
+  $("#layers").innerHTML = tr.lens.map((top, i) => `
+    <div class="layer-row">
+      <span class="muted">${names[i]}</span>
+      ${top.map((t) => `<span class="c"><b>${esc(t.label)}</b>${(t.p * 100).toFixed(0)}%</span>`).join("")}
+    </div>`).join("")
+    + `<div class="small muted" style="margin-top:6px">‖x‖ je Schicht: ${tr.resid_norm.map((n) => n.toFixed(1)).join(" → ")}</div>`;
+}
+
+$("#own").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const p = $("#own-prompt").value || "\n";
+  chat.send({ prompt: p, max_new: 200, temperature: 0.8, top_k: 40, top_p: 0.95 });
+});
+
+// ---------- Analyse ----------
+let an = null, anLayer = 0, anHead = -1;
+$("#an-form").addEventListener("submit", (e) => { e.preventDefault(); runAnalyze(); });
+async function runAnalyze() {
+  an = await api("/api/analyze", { method: "POST", body: { text: $("#an-text").value, layer: anLayer } });
+  $("#surprise").innerHTML = an.tokens.map((t, i) => {
+    const p = i === 0 ? null : an.next_p[i - 1];
+    const txt = t === "⏎" ? "⏎\n" : t === "␣" ? " " : t;
+    return `<span style="background:${p == null ? "transparent" : confColor(p)}" title="${p == null ? "" : (p * 100).toFixed(1) + "%"}">${esc(txt)}</span>`;
+  }).join("");
+  drawMatrix();
+}
+
+function drawMatrix() {
+  if (!an) return;
+  const L = an.attn, n = an.tokens.length, cell = Math.max(6, Math.min(14, Math.floor(900 / n)));
+  const M = anHead < 0 ? L[0].map((r, i) => r.map((_, j) => L.reduce((s, h) => s + h[i][j], 0) / L.length)) : L[anHead];
+  const pad = 18, c = $("#matrix");
+  c.width = n * cell + pad; c.height = n * cell + pad;
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "#0d0f12"; ctx.fillRect(0, 0, c.width, c.height);
+  ctx.font = `${Math.min(11, cell)}px monospace`; ctx.fillStyle = "#8b93a1"; ctx.textAlign = "center";
+  an.tokens.forEach((t, i) => {
+    ctx.fillText(t.length > 1 ? "·" : t, pad + i * cell + cell / 2, 12);
+    ctx.fillText(t.length > 1 ? "·" : t, 8, pad + i * cell + cell - 2);
+  });
+  for (let i = 0; i < n; i++) {
+    const mx = Math.max(...M[i].slice(0, i + 1));
+    for (let j = 0; j <= i; j++) {
+      ctx.fillStyle = attnColor(M[i][j] / mx);
+      ctx.fillRect(pad + j * cell, pad + i * cell, cell - 1, cell - 1);
+    }
+  }
+  c.onmousemove = (e) => {
+    const r = c.getBoundingClientRect();
+    const j = Math.floor((e.clientX - r.left - pad) / cell), i = Math.floor((e.clientY - r.top - pad) / cell);
+    if (i >= 0 && j >= 0 && i < n && j <= i)
+      $("#an-hover").textContent = `„${an.tokens[i]}“ (Pos. ${i}) schaut auf „${an.tokens[j]}“ (Pos. ${j}): ${(M[i][j] * 100).toFixed(1)}%`;
+  };
+}
+
+buildTabs();
+</script>
+</body>
+</html>

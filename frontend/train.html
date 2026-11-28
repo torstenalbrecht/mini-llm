@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mini·llm – Training</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<main class="train">
+  <div class="grid">
+    <section class="panel grid">
+      <div>
+        <h2>1 · Trainingstexte</h2>
+        <p class="hint">Reine .txt-Dateien. Mehr Text = besseres Modell (ab ~1 MB wird es interessant).</p>
+      </div>
+      <div class="list" id="corpus"></div>
+      <div class="drop" id="drop">Datei hierher ziehen oder <u>auswählen</u><input type="file" id="file" accept=".txt,text/plain" multiple hidden></div>
+      <details>
+        <summary class="small muted" style="cursor:pointer">Text direkt einfügen</summary>
+        <div class="grid" style="margin-top:8px">
+          <input type="text" id="paste-name" placeholder="Dateiname, z. B. notizen">
+          <textarea id="paste-text" rows="5" placeholder="Text …"></textarea>
+          <button class="btn" id="paste-save" type="button">Speichern</button>
+        </div>
+      </details>
+    </section>
+
+    <section class="panel grid">
+      <h2>2 · Modell</h2>
+      <div class="seg">
+        <label><input type="radio" name="mode" value="continue" checked> Weitertrainieren</label>
+        <label><input type="radio" name="mode" value="scratch"> Neu von Null</label>
+      </div>
+      <div id="mode-continue" class="grid">
+        <label class="f">Ausgangsmodell <select id="base"></select></label>
+        <p class="hint" style="margin:0">Fine-Tuning: Das Modell behält, was es kann, und passt sich an deine Texte an. Kleinere Lernrate empfohlen.</p>
+        <fieldset>
+          <legend>Modell vergrößern (optional)</legend>
+          <div class="cfg">
+            <label class="f">Zusätzliche Layer <input type="number" id="add_layers" value="0" min="0" max="48"></label>
+            <label class="f">Kontext (Bytes) <input type="number" id="grow_block_size" placeholder="unverändert" min="16" max="4096" step="64"></label>
+          </div>
+          <p class="hint" style="margin:8px 0 0">Neue Layer starten „neutral“, das Modell vergisst also nichts und nutzt die zusätzliche Kapazität beim Weiterlernen.</p>
+        </fieldset>
+      </div>
+      <div id="mode-scratch" hidden>
+        <div class="cfg">
+          <label class="f">Layer <input type="number" id="n_layer" value="4" min="1" max="48"></label>
+          <label class="f">Heads <input type="number" id="n_head" value="4" min="1" max="32"></label>
+          <label class="f">Breite (n_embd) <input type="number" id="n_embd" value="128" min="16" max="2048" step="16"></label>
+          <label class="f">Kontext (Bytes) <input type="number" id="block_size" value="256" min="16" max="4096" step="16"></label>
+        </div>
+      </div>
+      <div>
+        <div class="small"><span id="size-txt">…</span></div>
+        <div class="sizebar"><div id="size-bar"></div></div>
+      </div>
+      <label class="row small"><input type="checkbox" id="allow_large"> Größer als 5 MB erlauben</label>
+      <p class="hint" id="large-hint" style="margin:0" hidden>Ohne Limit gilt: Größere Modelle lernen mehr, brauchen aber spürbar mehr Text, RAM und Zeit.
+        Doppelte Breite heißt etwa 4× so viel Rechenzeit pro Schritt.</p>
+    </section>
+
+    <section class="panel grid">
+      <h2>3 · Training</h2>
+      <div class="cfg">
+        <label class="f">Schritte <input type="number" id="steps" value="1000" min="10" step="100"></label>
+        <label class="f">Lernrate <input type="number" id="lr" value="0.001" step="0.0005" min="0.00001"></label>
+        <label class="f">Batch-Größe <input type="number" id="batch" value="32" min="1" max="256"></label>
+        <label class="f">Speichern als <input type="text" id="save_as" value="mein-modell"></label>
+      </div>
+      <label class="f">Prompt für Zwischenproben <input type="text" id="sample_prompt" value="ROMEO:"></label>
+      <div class="row">
+        <button class="btn primary" id="start">Training starten</button>
+        <button class="btn danger" id="stop" disabled>Stoppen &amp; speichern</button>
+      </div>
+      <div class="err" id="err"></div>
+    </section>
+  </div>
+
+  <div class="grid">
+    <section class="panel grid">
+      <div class="row" style="justify-content:space-between">
+        <h2>Verlauf</h2>
+        <span class="small mono muted" id="speed"></span>
+      </div>
+      <div class="progress"><div id="prog"></div></div>
+      <div class="row small mono"><span id="status">bereit</span><span class="muted" style="margin-left:auto" id="nums"></span></div>
+      <canvas class="chart" id="chart"></canvas>
+      <div class="row small muted">
+        <span><span style="color:var(--accent)">━</span> Loss (geglättet)</span>
+        <span><span style="color:var(--accent-2)">●</span> Validierung</span>
+        <span>Loss = wie „überrascht“ das Modell vom echten nächsten Zeichen ist. Niedriger ist besser; ~1,5 heißt: Wörter sitzen meist.</span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Zwischenproben</h2>
+      <p class="hint">So schreibt das Modell beim jeweiligen Trainingsstand.</p>
+      <div class="samples" id="samples"><span class="muted small">Noch keine.</span></div>
+    </section>
+
+    <section class="panel">
+      <h2>Gespeicherte Modelle</h2>
+      <p class="hint">Das aktive Modell wird im Chat und Inspector verwendet.</p>
+      <div class="list" id="models"></div>
+    </section>
+  </div>
+</main>
+
+<script src="/static/common.js"></script>
+<script>
+header("train");
+let steps = [], evals = [], total = 1;
+
+// ---------- Korpus ----------
+async function loadCorpus() {
+  const files = await api("/api/corpus");
+  const checked = new Set($$("#corpus input:checked").map((i) => i.value));
+  $("#corpus").innerHTML = files.length ? files.map((f) => `
+    <label class="item" title="${esc(f.preview)}">
+      <input type="checkbox" value="${esc(f.name)}" ${checked.has(f.name) || (!checked.size && files.length === 1) ? "checked" : ""}>
+      <span class="name">${esc(f.name)}</span><span class="muted small">${fmtBytes(f.bytes)}</span>
+      <button class="x" data-del="${esc(f.name)}" type="button">✕</button>
+    </label>`).join("") : `<span class="small muted">Noch keine Texte.</span>`;
+  $$("#corpus [data-del]").forEach((b) => b.onclick = async (e) => {
+    e.preventDefault();
+    if (confirm(`${b.dataset.del} löschen?`)) { await api("/api/corpus/" + encodeURIComponent(b.dataset.del), { method: "DELETE" }); loadCorpus(); }
+  });
+}
+async function upload(files) {
+  for (const f of files) { const fd = new FormData(); fd.append("file", f); await api("/api/corpus", { method: "POST", body: fd }); }
+  loadCorpus();
+}
+const drop = $("#drop");
+drop.onclick = () => $("#file").click();
+$("#file").onchange = (e) => upload(e.target.files);
+drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); upload(e.dataTransfer.files); };
+$("#paste-save").onclick = async () => {
+  await api("/api/corpus/text", { method: "POST", body: { name: $("#paste-name").value || "text", text: $("#paste-text").value } });
+  $("#paste-text").value = ""; loadCorpus();
+};
+
+// ---------- Modelle ----------
+async function loadModels() {
+  const ms = await api("/api/models");
+  const cur = $("#base").value;
+  $("#base").innerHTML = ms.map((m) => `<option ${m.name === cur || (!cur && m.active) ? "selected" : ""}>${esc(m.name)}</option>`).join("");
+  $("#models").innerHTML = ms.map((m) => `
+    <div class="item ${m.active ? "active" : ""}">
+      <span class="dot ${m.active ? "live" : ""}"></span>
+      <span class="name">${esc(m.name)}${m.bytes > 5e6 ? ` <span class="pill" style="color:var(--accent)">&gt; 5 MB</span>` : ""}<br><span class="muted small">${fmtBytes(m.bytes)}${m.meta.layers ? " · " + m.meta.layers + " Layer" : ""} ·${fmtNum(m.meta.steps || 0)} Schritte${m.meta.val_loss ? " · val " + m.meta.val_loss.toFixed(2) : ""}${m.meta.trained_at ? " · " + m.meta.trained_at : ""}</span></span>
+      ${m.active ? `<span class="pill">aktiv</span>` : `<button class="btn" data-act="${esc(m.name)}">Aktivieren</button>`}
+      ${m.name === "base" || m.active ? "<span></span>" : `<button class="x" data-del="${esc(m.name)}">✕</button>`}
+    </div>`).join("");
+  $$("#models [data-act]").forEach((b) => b.onclick = async () => { await api("/api/models/activate", { method: "POST", body: { name: b.dataset.act } }); loadModels(); renderModelBadge(); });
+  $$("#models [data-del]").forEach((b) => b.onclick = async () => { if (confirm(`Modell ${b.dataset.del} löschen?`)) { await api("/api/models/" + b.dataset.del, { method: "DELETE" }); loadModels(); } });
+  estimate();
+}
+
+// ---------- Modus & Größe ----------
+const isScratch = () => $("input[name=mode]:checked").value === "scratch";
+$$("input[name=mode]").forEach((r) => r.onchange = () => {
+  const s = isScratch();
+  $("#mode-scratch").hidden = !s; $("#mode-continue").hidden = s;
+  $("#lr").value = s ? 0.003 : 0.001;
+  estimate();
+});
+
+// Architektur-/Größen-Parameter, wie sie ans Backend gehen
+function archParams() {
+  const b = { allow_large: $("#allow_large").checked };
+  if (isScratch()) {
+    b.base_model = null;
+    ["n_layer", "n_head", "n_embd", "block_size"].forEach((k) => b[k] = +$("#" + k).value);
+  } else {
+    b.base_model = $("#base").value || null;
+    b.add_layers = +$("#add_layers").value || 0;
+    b.grow_block_size = +$("#grow_block_size").value || null;
+  }
+  return b;
+}
+
+let estTimer, running = false;
+function estimate() { clearTimeout(estTimer); estTimer = setTimeout(doEstimate, 150); }
+async function doEstimate() {
+  if (!isScratch() && !$("#base").value) return;
+  let r;
+  try { r = await api("/api/estimate", { method: "POST", body: archParams() }); }
+  catch (e) { $("#size-txt").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
+  const allow = $("#allow_large").checked;
+  $("#large-hint").hidden = !allow;
+  // Balken: relativ zu 5 MB; ohne Limit wird er bei Überschreitung bernsteinfarben
+  $("#size-bar").style.width = Math.min(100, (r.bytes / r.limit) * 100) + "%";
+  $("#size-bar").classList.toggle("over", !r.ok);
+  $("#size-bar").style.background = r.ok && r.over_limit ? "var(--accent)" : "";
+  const c = r.config;
+  const arch = `${c.n_layer} Layer · ${c.n_head} Heads · Breite ${c.n_embd} · Kontext ${c.block_size}`;
+  $("#size-txt").innerHTML = !r.valid ? `<span class="err">Breite muss durch Heads teilbar sein.</span>`
+    : `${fmtNum(r.params)} Parameter · <b>${fmtBytes(r.bytes)}</b>`
+      + (r.over_limit ? (allow ? ` <span class="pill" style="color:var(--accent)">über 5 MB</span>`
+                               : ` <span class="err">– über 5 MB, Option unten aktivieren</span>`) : " von 5 MB")
+      + `<br><span class="muted">${arch}</span>`;
+  $("#start").disabled = running || !r.ok;
+}
+["n_layer", "n_head", "n_embd", "block_size", "add_layers", "grow_block_size", "base", "allow_large"]
+  .forEach((k) => $("#" + k).addEventListener("input", estimate));
+$("#base").addEventListener("change", estimate);
+
+// ---------- Start / Stopp ----------
+$("#start").onclick = async () => {
+  $("#err").textContent = "";
+  const body = {
+    ...archParams(),
+    corpus: $$("#corpus input:checked").map((i) => i.value),
+    save_as: $("#save_as").value, steps: +$("#steps").value, lr: +$("#lr").value,
+    batch_size: +$("#batch").value, sample_prompt: $("#sample_prompt").value || "\n",
+    eval_every: Math.max(25, Math.round(+$("#steps").value / 20)),
+  };
+  try { await api("/api/train/start", { method: "POST", body }); }
+  catch (e) { $("#err").textContent = e.message; }
+};
+$("#stop").onclick = () => api("/api/train/stop", { method: "POST" });
+
+function setRunning(r) { running = r; $("#start").disabled = r; $("#stop").disabled = !r; if (!r) estimate(); }
+
+// ---------- Live-Events ----------
+liveSocket("/ws/train", (m) => {
+  if (m.type === "status") {
+    setRunning(m.running); total = m.total || 1;
+    evals = m.history || []; steps = [];
+    $("#status").textContent = m.message;
+    if (m.samples?.length) renderSamples(m.samples);
+    $("#prog").style.width = (m.running ? (m.step / total) * 100 : 0) + "%";
+    draw();
+  } else if (m.type === "train_start") {
+    steps = []; evals = []; setRunning(true); $("#samples").innerHTML = "";
+    $("#status").textContent = m.message;
+  } else if (m.type === "train_info") {
+    $("#status").textContent = m.message;
+  } else if (m.type === "train_step") {
+    total = m.total; steps.push(m);
+    $("#prog").style.width = (m.step / m.total) * 100 + "%";
+    $("#nums").textContent = `Schritt ${m.step}/${m.total} · Loss ${m.loss_ema.toFixed(3)} · LR ${m.lr.toExponential(1)}`;
+    $("#speed").textContent = `${fmtNum(Math.round(m.tok_per_s))} Bytes/s`;
+    draw();
+  } else if (m.type === "train_eval") {
+    evals.push(m); draw();
+    const d = document.createElement("div"); d.className = "sample";
+    d.innerHTML = `<span class="st">Schritt ${m.step} · val ${m.val.toFixed(3)}</span>${esc(m.sample)}`;
+    if ($("#samples .muted")) $("#samples").innerHTML = "";
+    $("#samples").prepend(d);
+  } else if (m.type === "train_done" || m.type === "train_error") {
+    setRunning(false);
+    $("#status").textContent = m.message;
+    if (m.type === "train_error") $("#err").textContent = m.message;
+    loadModels();
+  }
+});
+
+function renderSamples(list) {
+  $("#samples").innerHTML = list.slice().reverse().map((s) => `<div class="sample"><span class="st">Schritt ${s.step}</span>${esc(s.text)}</div>`).join("");
+}
+
+// ---------- Loss-Diagramm ----------
+function draw() {
+  const c = $("#chart"), dpr = devicePixelRatio || 1;
+  const W = c.clientWidth, H = c.clientHeight;
+  c.width = W * dpr; c.height = H * dpr;
+  const ctx = c.getContext("2d"); ctx.scale(dpr, dpr); ctx.clearRect(0, 0, W, H);
+  const pts = [...steps.map((s) => s.loss_ema), ...evals.map((e) => e.val)];
+  if (!pts.length) { ctx.fillStyle = "#8b93a1"; ctx.font = "13px system-ui"; ctx.fillText("Startet das Training, erscheint hier die Lernkurve.", 12, 24); return; }
+  const lo = Math.max(0, Math.min(...pts) - 0.1), hi = Math.max(...pts) + 0.1;
+  const L = 40, R = 10, T = 10, B = 24;
+  const x = (s) => L + (s / total) * (W - L - R), y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+  ctx.strokeStyle = "#2a2f38"; ctx.fillStyle = "#8b93a1"; ctx.font = "11px monospace"; ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const v = lo + (hi - lo) * i / 4; ctx.beginPath(); ctx.moveTo(L, y(v)); ctx.lineTo(W - R, y(v)); ctx.stroke();
+    ctx.fillText(v.toFixed(2), 4, y(v) + 4);
+  }
+  ctx.fillText("0", L, H - 6); ctx.textAlign = "right"; ctx.fillText(total, W - R, H - 6); ctx.textAlign = "left";
+  ctx.strokeStyle = "#ffb000"; ctx.lineWidth = 2; ctx.beginPath();
+  steps.forEach((s, i) => i ? ctx.lineTo(x(s.step), y(s.loss_ema)) : ctx.moveTo(x(s.step), y(s.loss_ema)));
+  ctx.stroke();
+  ctx.fillStyle = "#4cc9f0";
+  evals.forEach((e) => { ctx.beginPath(); ctx.arc(x(e.step), y(e.val), 4, 0, 7); ctx.fill(); });
+}
+addEventListener("resize", draw);
+
+loadCorpus(); loadModels(); draw();
+</script>
+</body>
+</html>

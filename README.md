@@ -1,93 +1,119 @@
-# mini-llm
+# mini·llm
 
+Ein eigenes, kleines Sprachmodell (GPT-Architektur) mit Weboberflächen.
+Das Grundmodell hat **858.880 Parameter** und belegt **3,4 MB** (Limit: 5 MB).
 
+| Seite | URL | Zweck |
+|---|---|---|
+| Chat | `/` | Text eingeben, das Modell schreibt ihn weiter (Streaming) |
+| Inspector | `/inspector` | Live zusehen, wie das Modell arbeitet |
+| Training | `/train` | Texte hochladen, trainieren, Modelle verwalten |
 
-## Getting started
+## Start
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+```bash
+# Docker / Podman
+docker compose up -d --build        # oder: podman compose up -d --build
+# → http://localhost:8000
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+# oder lokal
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -r requirements.txt
+cd backend && uvicorn app:app --port 8000
+```
 
-## Add your files
+Tipp: Chat und Inspector in zwei Fenstern nebeneinander öffnen. Der Inspector
+folgt automatisch jeder Chat-Anfrage.
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+## Wie das Modell funktioniert
+
+- **Byte-Tokenizer:** Das Vokabular besteht aus den 256 möglichen Bytes. Damit
+  versteht jedes Modell jeden UTF-8-Text (auch Umlaute), und man kann ohne neuen
+  Tokenizer auf beliebigen Texten weitertrainieren. Der Nachteil: Ein Umlaut belegt
+  2 Tokens, und das Modell muss Wörter erst Buchstabe für Buchstabe lernen.
+- **Architektur:** 4 Transformer-Blöcke × 4 Attention-Heads, Breite 128,
+  Kontext 256 Bytes, Pre-LayerNorm, GELU, gekoppelte Ein- und Ausgabe-Embeddings
+  (Weight-Tying).
+- **Grundversion:** Trainiert mit 2.000 Schritten auf *Tiny Shakespeare*
+  (gemeinfrei, 1,1 MB). Es schreibt also Englisch im Stil eines Theaterstücks.
+  Für Deutsch: siehe unten.
+
+Ehrlich gesagt: Ein Modell dieser Größe lernt Rechtschreibung, Wortformen und den
+Stil seiner Trainingstexte, aber kein Weltwissen und keine echten Antworten auf
+Fragen. Der Chat ist deshalb eine *Fortsetzung* deines Textes und kein Assistent.
+Die Größe ist genau richtig, um zu verstehen, wie LLMs arbeiten, und um sie auf
+dem eigenen Rechner zu trainieren.
+
+## Inspector
+
+- **Live-Generierung:** Jedes erzeugte Zeichen ist nach der Sicherheit des Modells
+  eingefärbt (grün = erwartet, rot = Glücksgriff). Ein Klick auf ein Zeichen zeigt
+  den Zustand des Modells genau in diesem Moment.
+- **Aufmerksamkeit:** Worauf das letzte Zeichen in jedem Layer und Head schaut.
+- **Wahrscheinlichkeiten:** die 12 besten Kandidaten fürs nächste Byte.
+- **Logit-Lens:** Was das Modell nach jeder einzelnen Schicht schon vorhersagen
+  würde. So sieht man, wie die Entscheidung von Schicht zu Schicht reift.
+- **Analyse:** komplette Attention-Matrix für einen festen Text, mit Hover.
+
+## Training
+
+Über die Weboberfläche (`/train`) oder die Kommandozeile:
+
+```bash
+# Deutsche Texte von Project Gutenberg laden → data/deutsch.txt
+python scripts/download_corpus.py
+
+# Grundmodell auf Deutsch weitertrainieren (Fine-Tuning)
+python backend/train_cli.py --corpus deutsch.txt --base base --save-as deutsch --steps 1500 --lr 1e-3
+
+# oder komplett neu von Null
+python backend/train_cli.py --corpus deutsch.txt --save-as deutsch-neu --steps 3000
+```
+
+- **Weitertrainieren** übernimmt Architektur und Wissen eines vorhandenen Modells.
+- **Neu von Null** erlaubt eine eigene Architektur. Die Seite rechnet die Größe
+  live aus und blockiert alles über 5 MB.
+- **Größer als 5 MB:** Standardmäßig gilt eine Grenze von 5 MB. Mit der Option
+  „Größer als 5 MB erlauben“ (CLI: `--allow-large`) fällt sie weg, in beiden Modi.
+- **Modell vergrößern:** Beim Weitertrainieren kann man Layer hinzufügen und den
+  Kontext verlängern (CLI: `--add-layers 4 --grow-context 512`). Die neuen Layer
+  starten neutral: Das vergrößerte Modell liefert zunächst exakt dieselben
+  Vorhersagen wie das Original und nutzt die zusätzliche Kapazität erst beim
+  Weiterlernen. Neue Kontextpositionen sind anfangs untrainiert, deshalb steigt der
+  Loss kurz an.
+- Training lässt sich jederzeit stoppen. Der aktuelle Stand wird dann gespeichert.
+- Richtwert: Auf 2 CPU-Kernen schafft das Grundmodell etwa 10.000 Bytes/s,
+  also rund 0,8 s pro Schritt. Mit `TORCH_THREADS` in `compose.yaml` mehr Kerne
+  zuweisen.
+- Loss-Orientierung: ~2,5 = Buchstabensalat, ~2,0 = Wortformen, ~1,5 = meist
+  echte Wörter mit erkennbarem Stil.
+
+## Struktur
 
 ```
-cd existing_repo
-git remote add origin https://gitlab.com/nullpointer-studio/mini-llm.git
-git branch -M main
-git push -uf origin main
+backend/
+  model.py      TinyGPT, Byte-Tokenizer, Speichern/Laden, Größenschätzung
+  engine.py     Sampling (Temperatur/Top-k/Top-p) + Trace-Daten für den Inspector
+  trainer.py    Training im Hintergrund-Thread mit Live-Events
+  app.py        FastAPI: REST + WebSockets (/ws/chat, /ws/trace, /ws/train)
+  train_cli.py  Training ohne Webserver
+frontend/       index.html (Chat), inspector.html, train.html – reines HTML/JS, ohne Build
+data/           Trainingstexte (.txt)
+models/         Checkpoints (.pt); base.pt = Grundversion
 ```
 
-## Integrate with your tools
+## API (Auszug)
 
-* [Set up project integrations](https://gitlab.com/nullpointer-studio/mini-llm/-/settings/integrations)
+| Methode | Pfad | |
+|---|---|---|
+| WS | `/ws/chat` | `{prompt, max_new, temperature, top_k, top_p, stop}` → Token-Stream |
+| WS | `/ws/trace` | Live-Trace jeder Generierung |
+| WS | `/ws/train` | Trainings-Events |
+| POST | `/api/analyze` | `{text}` → Attention-Matrizen |
+| GET/POST | `/api/models`, `/api/models/activate` | Modelle |
+| GET/POST/DELETE | `/api/corpus` | Trainingstexte |
+| POST | `/api/train/start`, `/api/train/stop` | Training |
 
-## Collaborate with your team
-
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
-
-## Test and Deploy
-
-Use the built-in continuous integration in GitLab.
-
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
-
-***
-
-# Editing this README
-
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
-
-## Suggestions for a good README
-
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
-
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
-
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
-
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+Achtung: Es gibt keine Authentifizierung. Wenn das öffentlich erreichbar sein soll,
+gehört es hinter einen Login (z. B. Keycloak über einen Reverse Proxy), denn
+jeder Besucher könnte sonst Training starten und Dateien hochladen.

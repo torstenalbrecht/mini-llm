@@ -1,0 +1,13 @@
+services:
+  mini-llm:
+    build: .
+    container_name: mini-llm
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./volumes/models:/app/models
+      - ./volumes/data:/app/data
+    environment:
+      TORCH_THREADS: "4"      # CPU-Kerne für Training/Generierung
+      ACTIVE_MODEL: "base"
+    restart: unless-stopped
